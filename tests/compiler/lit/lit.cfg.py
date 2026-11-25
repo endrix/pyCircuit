@@ -21,6 +21,7 @@ for name, path in (
     ("%pycircuit_emit", config.pycircuit_emit),
     ("%pycircuit_source_unit", config.pycircuit_source_unit),
     ("%pycircuit_link", config.pycircuit_link),
+    ("%pycircuit_lsp_server", config.pycircuit_lsp_server),
     ("%FileCheck", config.filecheck),
     ("%cxx", config.cxx),
     ("%python", config.python),
@@ -35,6 +36,9 @@ config.environment["PATH"] = (
     os.path.dirname(config.filecheck) + os.pathsep + os.environ.get("PATH", "")
 )
 config.environment["PYTHONDONTWRITEBYTECODE"] = "1"
+# The language server is built where MLIR's server can run as a child (POSIX).
+if os.path.exists(config.pycircuit_lsp_server):
+    config.available_features.add("lsp-server")
 for name in ("verilator", "iverilog", "vvp", "yosys"):
     path = shutil.which(name)
     if path:

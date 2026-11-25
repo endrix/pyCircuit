@@ -57,3 +57,19 @@ target_link_libraries(pycircuit-opt PRIVATE
   MLIROptLib
   MLIRTransforms
 )
+
+# MLIR's language server for pyCircuit IR, with the region/block tree the MLIR
+# viewer draws. It runs MLIR's server as a child over pipes: POSIX only.
+if(NOT WIN32)
+  add_executable(pycircuit-lsp-server lsp-server.cpp)
+  target_link_libraries(pycircuit-lsp-server PRIVATE
+    pycircuit_project_options
+    ACIRDialect
+    MLIRArithDialect
+    MLIRAsmParser
+    MLIRFuncDialect
+    MLIRLspServerLib
+    MLIRSCFDialect
+    LLVMSupportLSP
+  )
+endif()

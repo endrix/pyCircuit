@@ -1,113 +1,48 @@
-"""Source structure -> Dialogram graph documents.
+"""Module definitions -> Dialogram graph documents.
 
 The document is the shape Dialogram's ``cli-plan`` acquisition reads from
-``pycircuit ide plan --format graph``: ``{"version", "graph": {"id", "nodes",
+``pycircuit-ide plan --format graph``: ``{"version", "graph": {"id", "nodes",
 "edges", "subgraphs", "meta"}, "partial"?, "errors"?}``, with ``--hierarchy``
 adding the ``hierarchy`` outline of nested instance graphs.
 
-One module definition is one graph:
+One module definition is one graph, drawn from what its source declares
+(:mod:`pycircuit._ide.model`):
 
 * its data inputs and outputs are ``wf-input`` / ``wf-output`` boundary nodes;
-  the clock and reset the compiler adds to every module are not drawn;
-* a child instance is a node. Its family comes from the callee's declared
-  primitive kind: a FIFO is a ``queue``, a DFF a ``register``, a memory a
-  ``memory``; an ordinary module is an ``instance`` the diagram drills into.
-  A standard leaf's constant inputs are the source stage's placeholders for
-  the connections Rule lowering makes, and are not drawn;
-* a module-scope state, a Rule, a Method that no Rule binds, and a module
-  reference parameter are nodes of their own families;
-* value wires are ``data`` edges from the producing endpoint (an input, an
-  instance output, a state, a constant or an expression ``logic`` node);
-* each push, pop, Method call, state read and state write of a Rule or Method
-  is an ``access`` edge, drawn the way its data moves: towards the target when
-  the call passes arguments (or returns nothing), away from it otherwise;
+* a child instance is a node: an ordinary module is an ``instance`` the
+  diagram drills into, a ``queue``, ``memory`` or ``register`` a standard leaf;
+* its state, Rules, Methods and module reference parameters are nodes of
+  their own families, and a module-scope computation is a ``logic`` node;
+* values are ``data`` edges; one that reads a field of its source says
+  which where it ends (``meta.toSlice``);
+* each use of a state is one ``state`` edge from it: a Rule or Method that
+  writes it, whatever it also reads, has no arrowhead, and a reader one;
+* each Method call of a Rule or Method is an ``access`` edge, drawn the way
+  its data moves: towards the target when the call passes arguments (or its
+  result is unused), away from it otherwise;
 * a reference an instantiation passes (``Writer(counter)``) is a ``reference``
   edge from the instance it names to the receiving instance.
-
-This is read-only navigation data derived from the compiler's description of
-the verified unit; it decides no semantics.
 """
 
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from .project import CompileError, Diagnostic, Project, Source, UnitCache
+from .logic import inner
+from .model import Definition, Endpoint, Location, SourceModel
 
 DOC_VERSION = "1.1"
 ROOT_SCOPE = "scope:root"
 #: Deeper than any real hierarchy; a guard against a definition nesting itself.
 MAX_DEPTH = 32
 DEFAULT_HIERARCHY_BUDGET = 500
-#: The compiler names instances the source leaves anonymous with this
-#: reserved prefix (``__pyc_call_0``); the diagram shows the callee instead.
-GENERATED_PREFIX = "__pyc_"
-
-
-def short_name(symbol: str) -> str:
-    return symbol.rsplit(".", 1)[-1]
-
-
-def family_of(primitive: str | None) -> str:
-    if primitive is None:
-        return "instance"
-    if primitive.startswith("fifo"):
-        return "queue"
-    if primitive.startswith("dff"):
-        return "register"
-    if "mem" in primitive:
-        return "memory"
-    return "primitive"
 
 
 def node_id(name: str) -> str:
     return f"node:{ROOT_SCOPE}:{name}"
-
-
-class Design:
-    """The module definitions a file's import closure describes, by symbol."""
-
-    def __init__(self, project: Project, cache: UnitCache) -> None:
-        self.project = project
-        self.cache = cache
-        self.modules: dict[str, tuple[dict[str, Any], Source]] = {}
-        self.owners: dict[str, dict[str, str]] = {}
-        self.diagnostics: list[Diagnostic] = []
-
-    def load(self, source: Source) -> list[dict[str, Any]]:
-        """Compile ``source`` and its imports; return the modules it defines."""
-        self.cache.compile(source)
-        return self._describe(source)
-
-    def _describe(self, source: Source) -> list[dict[str, Any]]:
-        structure = self.cache.describe(source)
-        for module in structure["modules"]:
-            self.modules[module["symbol"]] = (module, source)
-        for entry in structure["imports"]:
-            if entry.get("source"):
-                self.owners.setdefault(entry["symbol"], entry["source"])
-        return list(structure["modules"])
-
-    def definition(self, symbol: str) -> tuple[dict[str, Any], Source] | None:
-        if symbol not in self.modules and symbol in self.owners:
-            source = self.project.owner_source(self.owners[symbol])
-            if source is not None and source in self.cache.keys:
-                try:
-                    self._describe(source)
-                except CompileError as failure:
-                    self.diagnostics.extend(failure.diagnostics)
-        return self.modules.get(symbol)
-
-    @staticmethod
-    def location(loc: dict[str, Any] | None, source: Source) -> dict[str, Any] | None:
-        if not loc:
-            return None
-        path = source.file(loc["path"])
-        if not path.is_file():
-            return None
-        return {"file": str(path), "line": loc["line"], "column": loc["column"]}
 
 
 class _Graph:
@@ -118,6 +53,9 @@ class _Graph:
         self.ports: dict[str, dict[str, dict[str, Any]]] = {}
         self.owner: dict[str, str] = {}
         self.edges: dict[str, dict[str, Any]] = {}
+        #: A port that carries a Struct is a bundle of one port per field,
+        #: which the editor draws as one bus and opens on its fields.
+        self.buses: dict[str, dict[str, str]] = {}
 
     def node(self, ident: str, kind: str, label: str, **fields: Any) -> str:
         if ident not in self.nodes:
@@ -136,12 +74,33 @@ class _Graph:
         name: str | None = None,
         value_type: str | None = None,
         role: str = "data",
+        fields: list[Any] | None = None,
     ) -> str:
         ident = f"port:{node}:{key}"
+        if ident in self.buses:
+            return ident
+        shown = key if name is None else name
+        if fields and len(fields) > 1 and ident not in self.ports[node]:
+            members = self.buses[ident] = {}
+            for part in fields:
+                member = members[part.name] = f"{ident}.{part.name}"
+                port = {
+                    "id": member,
+                    "name": part.name,
+                    "direction": direction,
+                    "role": role,
+                    "group": shown,
+                }
+                if part.type:
+                    port["type"] = part.type
+                self.ports[node][member] = port
+                self.owner[member] = node
+            self.owner[ident] = node
+            return ident
         if ident not in self.ports[node]:
             port: dict[str, Any] = {
                 "id": ident,
-                "name": name or key,
+                "name": key if name is None else name,
                 "direction": direction,
                 "role": role,
             }
@@ -152,432 +111,407 @@ class _Graph:
         return ident
 
     def edge(self, source: str, target: str, role: str, **meta: Any) -> None:
-        ident = f"edge:{source}->{target}"
-        if ident in self.edges:
-            return
-        self.edges[ident] = {
-            "id": ident,
-            "from": source,
-            "to": target,
-            "fromNode": self.owner[source],
-            "toNode": self.owner[target],
-            "scope": ROOT_SCOPE,
-            "meta": {"role": role, **{k: v for k, v in meta.items() if v}},
-        }
+        """A connection. Between bundles it is one edge per field: a field
+        read leaves its own, and a whole Struct every one of them."""
+        sources, targets = self.buses.get(source), self.buses.get(target)
+        # The field an edge reads is written where the edge ends: edges that
+        # read different fields of one port share their first stretch, and
+        # each ends at a port of its own.
+        field = meta.pop("label", None)
+        if field:
+            meta["toSlice"] = meta["toSliceLabel"] = field
+        read = str(field or "").split(".")[0]
+        if sources and read in sources:
+            source, sources = sources[read], None
+        if sources and targets:
+            shared = [name for name in sources if name in targets]
+            pairs = [(sources[name], targets[name]) for name in shared] or list(
+                zip(sources.values(), targets.values(), strict=False)
+            )
+        elif sources:
+            pairs = [(member, target) for member in sources.values()]
+        elif targets:
+            pairs = [(source, member) for member in targets.values()]
+        else:
+            pairs = [(source, target)]
+        for source, target in pairs:
+            ident = f"edge:{source}->{target}"
+            if ident not in self.edges:
+                self.edges[ident] = {
+                    "id": ident,
+                    "from": source,
+                    "to": target,
+                    "fromNode": self.owner[source],
+                    "toNode": self.owner[target],
+                    "scope": ROOT_SCOPE,
+                    "meta": {"role": role, **{k: v for k, v in meta.items() if v}},
+                }
 
     def finish(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        nodes = []
-        for ident, node in self.nodes.items():
-            nodes.append({**node, "ports": list(self.ports[ident].values())})
+        nodes = [
+            {**node, "ports": list(self.ports[ident].values())}
+            for ident, node in self.nodes.items()
+        ]
         return nodes, list(self.edges.values())
 
 
-class GraphBuilder:
-    def __init__(self, design: Design) -> None:
-        self.design = design
+def _meta(family: str, where: Location | None) -> dict[str, Any]:
+    meta: dict[str, Any] = {"definitionAnnotations": [{"name": family}]}
+    if where:
+        meta["source"] = where.to_json()
+    return meta
 
-    def document(self, symbol: str) -> dict[str, Any]:
-        module, source = self.design.modules[symbol]
-        return _ModuleGraph(self.design, module, source).document()
 
-    def drill_down(self, symbol: str) -> list[tuple[str, str]]:
-        """``(instance name, callee symbol)`` for each child with a graph."""
-        module, _ = self.design.modules[symbol]
-        children = []
-        for instance in module["instances"]:
-            callee = instance["callee"]
-            if instance["primitive"] is None and self.design.definition(callee):
-                children.append((instance["name"], callee))
-        return children
+def _signature(arguments: list[Any], results: list[Any]) -> str:
+    text = ", ".join(f"{a.name}: {a.type}" if a.type else a.name for a in arguments)
+    types = [r.type or "?" for r in results]
+    if not types:
+        return f"({text})"
+    returns = types[0] if len(types) == 1 else f"tuple[{', '.join(types)}]"
+    return f"({text}) -> {returns}"
 
-    def hierarchy(
-        self, symbol: str, budget: int = DEFAULT_HIERARCHY_BUDGET
-    ) -> dict[str, Any]:
-        """The root's document plus ``hierarchy``, the ``{graph, hierarchy}``
-        envelope Dialogram's hierarchy cache reads: every nested instance with
-        its own document, breadth first under ``budget``. An instance past the
-        budget, past :data:`MAX_DEPTH` or of a definition on its own lineage is
-        listed ``truncated`` without a graph."""
-        root = self._entry(symbol, [], None)
-        graphs = 1
-        queue = deque([(symbol, root, (symbol,))])
-        while queue:
-            parent, entry, lineage = queue.popleft()
-            for name, callee in self.drill_down(parent):
-                path = [*entry["path"], name]
-                if len(path) > MAX_DEPTH or callee in lineage or graphs >= budget:
-                    entry["children"].append(
-                        {
-                            "path": path,
-                            "workflowName": short_name(callee),
-                            "sourcePath": str(self.design.modules[callee][1].path),
-                            "nodeId": node_id(name),
-                            "children": [],
-                            "truncated": True,
-                        }
-                    )
-                    continue
-                child = self._entry(callee, path, node_id(name))
-                graphs += 1
-                entry["children"].append(child)
-                queue.append((callee, child, (*lineage, callee)))
-        exported = root.pop("graph")
-        return {**exported, "hierarchy": root}
 
-    def _entry(self, symbol: str, path: list[str], ident: str | None) -> dict[str, Any]:
-        doc = self.document(symbol)
-        entry: dict[str, Any] = {
-            "path": path,
-            "workflowName": short_name(symbol),
-            "sourcePath": str(self.design.modules[symbol][1].path),
-            "children": [],
-            "graph": doc,
-            "nodeCount": sum(
-                1
-                for n in doc["graph"]["nodes"]
-                if n["kind"] not in ("wf-input", "wf-output")
-            ),
-        }
-        if ident:
-            entry["nodeId"] = ident
-        return entry
+def document(
+    definition: Definition, errors: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """The graph document of one module definition."""
+    return _ModuleGraph(definition).document(errors or [])
 
 
 class _ModuleGraph:
-    def __init__(self, design: Design, module: dict[str, Any], source: Source) -> None:
-        self.design = design
-        self.module = module
-        self.source = source
+    def __init__(self, definition: Definition) -> None:
+        self.d = definition
         self.graph = _Graph()
-        self.logic = {entry["id"]: entry for entry in module["logic"]}
+        self.instances = {i.id: i for i in definition.instances}
+        self.wires = {w.id: w for w in definition.wires}
         self.constants = 0
-        bound = {rule["method"]: rule["name"] for rule in module["rules"]}
-        self.actor_of = {name: rule for name, rule in bound.items() if name}
-        self.actor_of.update({rule["name"]: rule["name"] for rule in module["rules"]})
-        self.used_outputs = self._used_outputs()
 
-    def document(self) -> dict[str, Any]:
-        m = self.module
-        self._boundary()
-        for reference in m["references"]:
-            self._reference(reference)
-        for instance in m["instances"]:
+    def document(self, errors: list[dict[str, Any]]) -> dict[str, Any]:
+        d, graph = self.d, self.graph
+        for port in d.inputs:
+            ident = graph.node(f"wf:input:{port.name}", "wf-input", port.name)
+            graph.port(ident, "out", "out", name=port.name, value_type=port.type)
+        for port in d.outputs:
+            ident = graph.node(f"wf:output:{port.name}", "wf-output", port.name)
+            graph.port(ident, "in", "in", name=port.name, value_type=port.type)
+        for name, module in d.references.items():
+            meta = _meta("reference", d.location)
+            meta["referencedEntityName"] = module.name
+            meta["referencedSource"] = module.location.to_json()
+            graph.node(node_id(name), "reference", name, type=module.name, meta=meta)
+        for instance in d.instances:
             self._instance_node(instance)
-        for state in m["states"]:
-            self.graph.node(
-                node_id(state["name"]),
+        for name, value_type, where in d.states:
+            ident = graph.node(
+                node_id(name),
                 "state",
-                state["name"],
-                type=state["type"],
-                meta=self._meta("state", state.get("location")),
+                name,
+                type=value_type,
+                meta=_meta("state", where),
             )
-        for rule in m["rules"]:
-            meta = self._meta("rule", rule.get("location"))
-            if rule.get("method") and rule["method"] != rule["name"]:
-                meta["method"] = rule["method"]
-            self.graph.node(node_id(rule["name"]), "rule", rule["name"], meta=meta)
-        for method in m["methods"]:
-            if method["name"] not in self.actor_of:
-                self.graph.node(
-                    node_id(method["name"]),
-                    "method",
-                    method["name"],
-                    type=_signature(method),
-                    meta=self._meta("method", method.get("location")),
+            # One unnamed port: every use of the state is an edge from it.
+            graph.port(
+                ident, "state", "out", name="", value_type=value_type, role="state"
+            )
+        for actor in d.actors:
+            ident = graph.node(
+                node_id(actor.name),
+                actor.kind,
+                actor.name,
+                type=_signature(actor.arguments, actor.results),
+                meta=_meta(actor.kind, actor.location),
+            )
+            for port in actor.results if actor.kind == "rule" else []:
+                # A Rule's result is a value of the module's wiring.
+                graph.port(
+                    ident, port.name, "out", value_type=port.type, fields=port.fields
                 )
-        for instance in m["instances"]:
+        # Every port before any edge: an edge finds a bundle where it ends.
+        for instance in d.instances:
+            self._instance_ports(instance)
+        for instance in d.instances:
             self._instance_wires(instance)
-        methods = {method["name"]: method for method in m["methods"]}
-        for rule in m["rules"]:
-            bound = methods.get(rule.get("method") or "", {})
-            captures = [*rule["captures"], *bound.get("captures", [])]
-            self._captures(node_id(rule["name"]), captures)
-        for method in m["methods"]:
-            if method["name"] not in self.actor_of:
-                self._captures(node_id(method["name"]), method["captures"])
-        for result in m["results"]:
-            source = self._endpoint(result["from"])
+        for actor in d.actors:
+            for name, endpoint in actor.captures:
+                self._wire(endpoint, node_id(actor.name), f"capture:{name}", name)
+            self._accesses(node_id(actor.name), actor.accesses)
+        for wire in d.wires:
+            if wire.family:
+                # A call is drawn whether or not its value is used yet.
+                self._logic(wire.id, wire.outputs[0])
+        for port, endpoint in d.results:
+            source = self._source(endpoint)
             if source:
-                self.graph.edge(
-                    source,
-                    self.graph.port(f"wf:output:{result['port']}", "in", "in"),
-                    "data",
-                )
-        for access in m["accesses"]:
-            self._access(access)
+                target = f"port:wf:output:{port}:in"
+                if target in graph.owner:
+                    graph.edge(source, target, "data", label=endpoint.field)
 
-        nodes, edges = self.graph.finish()
+        nodes, edges = graph.finish()
         meta: dict[str, Any] = {
-            "file": str(self.source.path),
-            "unitKind": m["root_kind"],
-            "symbol": m["symbol"],
+            "file": str(d.file),
+            "unitKind": d.kind,
+            "symbol": d.name,
+            "source": d.location.to_json(),
         }
-        where = self.design.location(m.get("location"), self.source)
-        if where:
-            meta["source"] = where
-        if m["parameters"]:
-            meta["parameters"] = [{"name": name} for name in m["parameters"]]
-        graph = {
-            "id": f"wf:{m['name']}",
-            "nodes": nodes,
-            "edges": edges,
-            "subgraphs": [
-                {
-                    "id": ROOT_SCOPE,
-                    "kind": "root",
-                    "parent": None,
-                    "controlNodeId": None,
-                    "children": [],
-                    "nodes": [n["id"] for n in nodes],
-                    "edges": [e["id"] for e in edges],
-                }
-            ],
-            "meta": meta,
+        doc: dict[str, Any] = {
+            "version": DOC_VERSION,
+            "graph": {
+                "id": f"wf:{d.name}",
+                "nodes": nodes,
+                "edges": edges,
+                "subgraphs": [_root_scope(nodes, edges)],
+                "meta": meta,
+            },
         }
-        doc: dict[str, Any] = {"version": DOC_VERSION, "graph": graph}
-        if self.design.diagnostics:
+        if errors:
             doc["partial"] = True
-            doc["errors"] = [d.to_json() for d in self.design.diagnostics]
+            doc["errors"] = errors
         return doc
 
-    # -- nodes ------------------------------------------------------------------
-
-    def _meta(self, family: str, loc: dict[str, Any] | None) -> dict[str, Any]:
-        meta: dict[str, Any] = {"definitionAnnotations": [{"name": family}]}
-        where = self.design.location(loc, self.source)
-        if where:
-            meta["source"] = where
-        return meta
-
-    def _boundary(self) -> None:
-        for port in self.module["inputs"]:
-            if port.get("domain"):
-                continue
-            ident = self.graph.node(
-                f"wf:input:{port['name']}", "wf-input", port["name"]
-            )
-            self.graph.port(
-                ident, "out", "out", name=port["name"], value_type=port["type"]
-            )
-        for port in self.module["outputs"]:
-            ident = self.graph.node(
-                f"wf:output:{port['name']}", "wf-output", port["name"]
-            )
-            self.graph.port(
-                ident, "in", "in", name=port["name"], value_type=port["type"]
-            )
-
-    def _reference(self, reference: dict[str, Any]) -> None:
-        meta = self._meta("reference", self.module.get("location"))
-        callee = reference.get("callee")
-        if callee:
-            meta["referencedEntityName"] = short_name(callee)
-            self._referenced_source(meta, callee)
+    def _instance_node(self, instance: Any) -> None:
+        meta = _meta(instance.family, instance.location)
+        meta["referencedEntityName"] = instance.callee
+        if instance.parameters:
+            meta["parameters"] = instance.parameters
+        if instance.definition is not None:
+            meta["networkInstance"] = True
+            meta["referencedSource"] = instance.definition.location.to_json()
         self.graph.node(
-            node_id(reference["name"]),
-            "reference",
-            reference["name"],
-            type=short_name(callee) if callee else None,
+            node_id(instance.id),
+            "instance",
+            instance.id,
+            type=instance.callee,
             meta=meta,
         )
 
-    def _referenced_source(self, meta: dict[str, Any], callee: str) -> None:
-        found = self.design.definition(callee)
-        if found:
-            where = self.design.location(found[0].get("location"), found[1])
-            if where:
-                meta["referencedSource"] = where
-
-    def _instance_node(self, instance: dict[str, Any]) -> None:
-        family = family_of(instance["primitive"])
-        name, callee = instance["name"], instance["callee"]
-        meta = self._meta(family, instance.get("location"))
-        meta["referencedEntityName"] = short_name(callee)
-        if instance["parameters"]:
-            meta["parameters"] = instance["parameters"]
-        if instance["primitive"] is not None:
-            meta["primitive"] = instance["primitive"]
-        elif self.design.definition(callee):
-            meta["networkInstance"] = True
-            self._referenced_source(meta, callee)
-        else:
-            meta["external"] = True
-        label = short_name(callee) if name.startswith(GENERATED_PREFIX) else name
-        self.graph.node(
-            node_id(name), "instance", label, type=short_name(callee), meta=meta
-        )
-
-    def _instance_wires(self, instance: dict[str, Any]) -> None:
-        ident = node_id(instance["name"])
-        leaf = instance["primitive"] is not None
-        for port in instance["inputs"]:
-            if port.get("domain"):
-                continue
-            endpoint = port.get("from")
-            if "constant" in port or (leaf and self._is_constant(endpoint)):
-                if leaf:
-                    continue
-                value = port.get("constant") or self._constant_text(endpoint)
-                endpoint = {"kind": "constant", "value": value}
-            target = self.graph.port(ident, port["port"], "in", value_type=port["type"])
-            source = self._endpoint(endpoint)
-            if source:
-                self.graph.edge(source, target, "data")
-        for port in instance["outputs"]:
-            if not leaf or (instance["name"], port["port"]) in self.used_outputs:
-                self.graph.port(ident, port["port"], "out", value_type=port["type"])
-        for binding in instance["references"]:
-            target = self.graph.port(ident, binding["name"], "in", role="reference")
-            receiver = binding["receiver"]
-            if receiver["kind"] == "reference":
-                holder, rest = receiver["name"], receiver["path"]
-            elif receiver["path"]:
-                holder, rest = receiver["path"][0], receiver["path"][1:]
+    def _instance_ports(self, instance: Any) -> None:
+        ident = node_id(instance.id)
+        definition = instance.definition
+        if definition is None:
+            return
+        inputs = {p.name: p for p in definition.inputs}
+        # Every input has its port, bound or not, for an edit to connect.
+        for name in definition.parameters:
+            if name in definition.references:
+                self.graph.port(ident, name, "in", role="reference")
             else:
-                continue
-            if node_id(holder) not in self.graph.nodes:
-                continue
-            source = self.graph.port(node_id(holder), "self", "out", role="reference")
-            self.graph.edge(
-                source,
-                target,
-                "reference",
-                label=".".join(rest) if rest else None,
-                unresolved=receiver.get("unresolved"),
+                port = inputs[name]
+                self.graph.port(
+                    ident, name, "in", value_type=port.type, fields=port.fields
+                )
+        for port in definition.outputs:
+            self.graph.port(
+                ident, port.name, "out", value_type=port.type, fields=port.fields
             )
 
-    # -- wires ------------------------------------------------------------------
+    def _instance_wires(self, instance: Any) -> None:
+        ident = node_id(instance.id)
+        definition = instance.definition
+        types = {p.name: p.type for p in definition.inputs} if definition else {}
+        for argument in instance.arguments:
+            if argument.reference:
+                self._reference(argument, ident)
+            else:
+                self._wire(
+                    argument.value,
+                    ident,
+                    argument.formal,
+                    argument.formal,
+                    types.get(argument.formal),
+                )
 
-    def _used_outputs(self) -> set[tuple[str, str]]:
-        used: set[tuple[str, str]] = set()
+    def _reference(self, argument: Any, ident: str) -> None:
+        handle = argument.value
+        target = self.graph.port(ident, argument.formal, "in", role="reference")
+        if handle is None or node_id(handle.node) not in self.graph.nodes:
+            return
+        source = self.graph.port(node_id(handle.node), "self", "out", role="reference")
+        self.graph.edge(source, target, "reference")
 
-        def note(endpoint: dict[str, Any] | None) -> None:
-            if endpoint and endpoint.get("kind") == "instance":
-                used.add((endpoint["name"], endpoint["port"]))
+    def _wire(
+        self,
+        endpoint: Endpoint | None,
+        node: str,
+        key: str,
+        name: str,
+        value_type: str | None = None,
+    ) -> None:
+        source = self._source(endpoint)
+        if source:
+            target = self.graph.port(node, key, "in", name=name, value_type=value_type)
+            if endpoint.kind == "state":
+                self.graph.edge(
+                    source, target, "state", label=endpoint.field, access="read"
+                )
+            else:
+                self.graph.edge(source, target, "data", label=endpoint.field)
 
-        for instance in self.module["instances"]:
-            for port in instance["inputs"]:
-                note(port.get("from"))
-        for result in self.module["results"]:
-            note(result["from"])
-        for entry in self.module["logic"]:
-            for endpoint in entry["inputs"]:
-                note(endpoint)
-        return used
-
-    def _captures(self, actor: str, captures: list[dict[str, Any]]) -> None:
-        """An input per enclosing value the body reads, named after it."""
-        for endpoint in captures:
-            source = self._endpoint(endpoint)
-            if not source:
-                continue
-            name = self._describe(endpoint)
-            target = self.graph.port(actor, f"capture:{name}", "in", name=name)
-            self.graph.edge(source, target, "data")
-
-    def _describe(self, endpoint: dict[str, Any]) -> str:
-        kind = endpoint["kind"]
-        if kind in ("input", "state"):
-            return endpoint["name"]
-        if kind in ("instance", "rule"):
-            holder = self.graph.nodes[node_id(endpoint["name"])]["label"]
-            return f"{holder}.{endpoint['port']}"
-        if kind == "logic":
-            return self.logic[endpoint["id"]]["operation"]
-        return str(endpoint.get("value", kind))
-
-    def _is_constant(self, endpoint: dict[str, Any] | None) -> bool:
-        return bool(
-            endpoint
-            and endpoint.get("kind") == "logic"
-            and not self.logic[endpoint["id"]]["inputs"]
-        )
-
-    def _constant_text(self, endpoint: dict[str, Any] | None) -> str:
-        return self.logic[endpoint["id"]]["operation"] if endpoint else "?"
-
-    def _endpoint(self, endpoint: dict[str, Any] | None) -> str | None:
-        """The port that drives a wire from ``endpoint``, creating it if needed."""
-        if not endpoint:
+    def _source(self, endpoint: Endpoint | None) -> str | None:
+        """The port that drives a wire from ``endpoint``, made if needed."""
+        if endpoint is None:
             return None
-        kind = endpoint.get("kind")
-        if kind == "input":
-            boundary = f"wf:input:{endpoint['name']}"
-            return f"port:{boundary}:out" if boundary in self.graph.nodes else None
-        if kind in ("instance", "state", "rule"):
-            holder = node_id(endpoint["name"])
-            if holder not in self.graph.nodes:
-                return None
-            port = "read" if kind == "state" else endpoint["port"]
-            return self.graph.port(holder, port, "out")
-        if kind == "constant":
+        graph = self.graph
+        if endpoint.kind == "input":
+            boundary = f"wf:input:{endpoint.node}"
+            return f"port:{boundary}:out" if boundary in graph.nodes else None
+        if endpoint.kind == "state":
+            return graph.port(node_id(endpoint.node), "state", "out")
+        if endpoint.kind in ("instance", "rule") and endpoint.port is not None:
+            holder = node_id(endpoint.node)
+            return (
+                graph.port(holder, endpoint.port, "out")
+                if holder in graph.nodes
+                else None
+            )
+        if endpoint.kind == "constant":
             self.constants += 1
-            ident = self.graph.node(
+            ident = graph.node(
                 node_id(f"constant{self.constants}"),
                 "constant",
-                endpoint["value"],
-                meta={"definitionAnnotations": [{"name": "logic"}]},
+                endpoint.node,
+                meta=_meta("logic", None),
             )
-            return self.graph.port(ident, "out", "out")
-        if kind == "logic":
-            return self._logic_node(endpoint["id"])
+            return graph.port(ident, "out", "out")
+        if endpoint.kind == "wire":
+            return self._logic(endpoint.node, endpoint.port or "out")
         return None
 
-    def _logic_node(self, logic_id: str) -> str:
-        ident = node_id(logic_id)
+    def _logic(self, wire_id: str, output: str) -> str:
+        """One module-scope computation: the values it reads in, each value
+        bound from it out."""
+        ident = node_id(wire_id)
+        wire = self.wires[wire_id]
+        if wire.family and ident not in self.graph.nodes:
+            self._called(ident, wire)
         if ident not in self.graph.nodes:
-            entry = self.logic[logic_id]
-            self.graph.node(
-                ident,
-                "logic",
-                entry["operation"],
-                meta=self._meta("logic", entry.get("location")),
+            meta = _meta("logic", wire.location)
+            meta["facts"] = [
+                {
+                    "label": "Computes",
+                    "value": f"```python\n{wire.code}\n```",
+                    "markdown": True,
+                }
+            ]
+            steps = inner(wire, ident)
+            nodes, edges = steps["nodes"], steps["edges"]
+            feeds = {e["to"]: e["from"] for e in edges}
+            own = f"port:{ident}:in:"
+            # A field read straight from an input is the path its edge
+            # carries, not a step.
+            picks = {
+                f"{n['id']}:out:out": (source.removeprefix(own), n["label"][1:])
+                for n in nodes
+                if n["label"].startswith(".")
+                and (source := feeds.get(f"{n['id']}:in:value", "")).startswith(own)
+            }
+            computing = [n for n in nodes if f"{n['id']}:out:out" not in picks]
+            # The step that gives its value names what it computes.
+            last = next(
+                (
+                    e["from"].split(":out:")[0]
+                    for e in edges
+                    if e["to"].startswith(f"port:{ident}:")
+                ),
+                None,
             )
-            for index, endpoint in enumerate(entry["inputs"]):
-                source = self._endpoint(endpoint)
-                if source:
-                    self.graph.edge(
-                        source, self.graph.port(ident, f"in{index}", "in"), "data"
-                    )
-        return self.graph.port(ident, "out", "out")
+            computes = next((n["label"] for n in nodes if n["id"] == last), None)
+            flat = len(computing) <= 1
+            if not flat:
+                # More than one step: opened in place, it draws them.
+                meta["inner"] = steps
+            self.graph.node(ident, "logic", wire.label, type=computes, meta=meta)
+            if flat:
+                # One step is the node itself: its inputs are the step's.
+                inputs = dict(wire.inputs)
+                for pin in (computing or nodes)[0]["ports"]:
+                    read, path = picks.get(feeds.get(pin["id"], ""), ("", ""))
+                    if not read:
+                        read = feeds.get(pin["id"], "").removeprefix(own)
+                    if pin["direction"] == "in" and read in inputs:
+                        endpoint = inputs[read]
+                        if path:
+                            joined = ".".join(filter(None, [endpoint.field, path]))
+                            endpoint = replace(endpoint, field=joined)
+                        operand = pin["name"]
+                        self._wire(endpoint, ident, f"in:{operand}", operand)
+            else:
+                for name, endpoint in wire.inputs:
+                    self._wire(endpoint, ident, f"in:{name}", name)
+            for name in wire.outputs:
+                self.graph.port(ident, name, "out")
+        return self.graph.port(ident, output, "out")
 
-    # -- accesses ---------------------------------------------------------------
+    def _called(self, ident: str, wire: Any) -> None:
+        """One call of a Struct, a function or a Rule template: an input per
+        field or parameter, in order, each fed by its argument."""
+        family = wire.family
+        meta = _meta(family, wire.location)
+        meta["facts"] = [
+            {
+                "label": "Builds" if family == "struct" else "Calls",
+                "value": f"```python\n{wire.code}\n```",
+                "markdown": True,
+            }
+        ]
+        self.graph.node(ident, family, wire.label, type=family, meta=meta)
+        types = {f.name: f.type for f in wire.fields}
+        for part in wire.fields:
+            self.graph.port(
+                ident,
+                f"in:{part.name}",
+                "in",
+                name=part.name,
+                value_type=part.type,
+                fields=part.fields,
+            )
+        # Its outputs before its inputs are wired: a value may feed back.
+        for index, name in enumerate(wire.outputs):
+            result = wire.results[index] if index < len(wire.results) else None
+            self.graph.port(
+                ident,
+                name,
+                "out",
+                value_type=result.type if result else None,
+                fields=result.fields if result else None,
+            )
+        for name, endpoint in wire.inputs:
+            self._wire(endpoint, ident, f"in:{name}", name, types.get(name))
 
-    def _access(self, access: dict[str, Any]) -> None:
-        actor_name = self.actor_of.get(access["actor"], access["actor"])
-        actor = node_id(actor_name)
-        if actor not in self.graph.nodes:
+    def _accesses(self, actor: str, accesses: list[Any]) -> None:
+        """A Rule's or Method's effects: one ``state`` edge from each state it
+        uses, and an ``access`` edge for each Method it calls. Every read
+        observes the committed value, so reading and writing a state is one
+        edge, without an arrowhead, and no loop."""
+        uses: dict[str, set[str]] = {}
+        for access in accesses:
+            if access.target.kind == "state":
+                uses.setdefault(access.target.node, set()).add(access.operation)
+            else:
+                self._access(actor, access)
+        for state, operations in uses.items():
+            if node_id(state) not in self.graph.nodes:
+                continue
+            source = self.graph.port(node_id(state), "state", "out")
+            target = self.graph.port(
+                actor, f"state:{state}", "in", name=state, role="state"
+            )
+            writes = "write" in operations
+            mode = "-".join(op for op in ("read", "write") if op in operations)
+            self.graph.edge(source, target, "state", access=mode, undirected=writes)
+
+    def _access(self, actor: str, access: Any) -> None:
+        target, graph = access.target, self.graph
+        holder = node_id(target.node)
+        if holder not in graph.nodes:
             return
-        operation, target = access["operation"], access["target"]
-        if target is None:
-            meta = self.graph.nodes[actor].setdefault("meta", {})
-            observes = meta.setdefault("observes", [])
-            if operation not in observes:
-                observes.append(operation)
-            return
-        if target["kind"] == "state":
-            holder, method, label = target["name"], operation, target["name"]
-            inward = operation == "write"
+        if target.kind == "method":
+            operation, label = "call", target.node
         else:
-            if target["kind"] == "instance" and target["path"]:
-                holder, rest = target["path"][0], target["path"][1:]
-            elif target["kind"] == "reference":
-                holder, rest = target["name"], target["path"]
-            else:  # a Method of this module
-                holder = self.actor_of.get(target["method"], target["method"])
-                rest = []
-            method = ".".join([*rest, target["method"]])
-            label = f"{holder}.{method}" if target["kind"] != "self" else method
-            inward = target["arguments"] > 0 or target["results"] == 0
-        holder_id = node_id(holder)
-        if holder_id not in self.graph.nodes:
-            return
-        if target["kind"] == "self":
-            method = "call"
-        there = self.graph.port(
-            holder_id, method, "in" if inward else "out", role="access"
-        )
-        here = self.graph.port(
+            operation = access.operation
+            label = f"{graph.nodes[holder]['label']}.{operation}"
+        inward = access.inward
+        there = graph.port(holder, operation, "in" if inward else "out", role="access")
+        here = graph.port(
             actor,
             f"{label}:{'out' if inward else 'in'}",
             "out" if inward else "in",
@@ -585,79 +519,162 @@ class _ModuleGraph:
             role="access",
         )
         if inward:
-            self.graph.edge(here, there, "access", operation=operation)
+            graph.edge(here, there, "access", operation=access.operation)
         else:
-            self.graph.edge(there, here, "access", operation=operation)
+            graph.edge(there, here, "access", operation=access.operation)
 
 
-def _signature(method: dict[str, Any]) -> str:
-    arguments = ", ".join(f"{a['name']}: {a['type']}" for a in method["arguments"])
-    results = [r["type"] for r in method["results"]]
-    returns = (
-        ""
-        if not results
-        else f" -> {results[0]}" if len(results) == 1 else f" -> ({', '.join(results)})"
-    )
-    return f"({arguments}){returns}"
-
-
-def failure_document(
-    unit_name: str, file: str, diagnostics: list[Diagnostic]
+def _root_scope(
+    nodes: list[dict[str, Any]], edges: list[dict[str, Any]]
 ) -> dict[str, Any]:
-    """An empty partial document for a file whose closure did not compile."""
     return {
-        "version": DOC_VERSION,
-        "partial": True,
-        "errors": [d.to_json() for d in diagnostics]
-        or [{"message": "compilation failed", "file": file}],
-        "graph": {
-            "id": f"wf:{unit_name}",
-            "nodes": [],
-            "edges": [],
-            "subgraphs": [
-                {
-                    "id": ROOT_SCOPE,
-                    "kind": "root",
-                    "parent": None,
-                    "controlNodeId": None,
-                    "children": [],
-                    "nodes": [],
-                    "edges": [],
-                }
-            ],
-            "meta": {"file": file},
-        },
+        "id": ROOT_SCOPE,
+        "kind": "root",
+        "parent": None,
+        "controlNodeId": None,
+        "children": [],
+        "nodes": [n["id"] for n in nodes],
+        "edges": [e["id"] for e in edges],
     }
 
 
-def pick_module(
-    modules: list[dict[str, Any]], file: Path, requested: str | None
+def hierarchy(
+    root: Definition, budget: int = DEFAULT_HIERARCHY_BUDGET
 ) -> dict[str, Any]:
+    """The root's document plus ``hierarchy``, the ``{graph, hierarchy}``
+    envelope Dialogram's hierarchy cache reads: every nested instance with its
+    own document, breadth first under ``budget``. A path step is the instance's
+    label. An instance past the budget, past :data:`MAX_DEPTH` or of a
+    definition on its own lineage is listed ``truncated`` without a graph."""
+    top = _entry(root, [], None)
+    graphs = 1
+    queue = deque([(root, top, ((root.file, root.name),))])
+    while queue:
+        parent, entry, lineage = queue.popleft()
+        for instance in parent.instances:
+            child = instance.definition
+            if child is None:
+                continue
+            path = [*entry["path"], instance.id]
+            key = (child.file, child.name)
+            if len(path) > MAX_DEPTH or key in lineage or graphs >= budget:
+                entry["children"].append(
+                    {
+                        "path": path,
+                        "workflowName": child.name,
+                        "sourcePath": str(child.file),
+                        "nodeId": node_id(instance.id),
+                        "children": [],
+                        "truncated": True,
+                    }
+                )
+                continue
+            nested = _entry(child, path, node_id(instance.id))
+            graphs += 1
+            entry["children"].append(nested)
+            queue.append((child, nested, (*lineage, key)))
+    exported = top.pop("graph")
+    return {**exported, "hierarchy": top}
+
+
+def _entry(
+    definition: Definition, path: list[str], ident: str | None
+) -> dict[str, Any]:
+    doc = document(definition)
+    entry: dict[str, Any] = {
+        "path": path,
+        "workflowName": definition.name,
+        "sourcePath": str(definition.file),
+        "children": [],
+        "graph": doc,
+        "nodeCount": sum(
+            1
+            for n in doc["graph"]["nodes"]
+            if n["kind"] not in ("wf-input", "wf-output")
+        ),
+    }
+    if ident:
+        entry["nodeId"] = ident
+    return entry
+
+
+def nested(root: Definition, path: list[str]) -> Definition:
+    """The definition an instance path under ``root`` reaches."""
+    current = root
+    for step in path:
+        found = next((i for i in current.instances if i.id == step), None)
+        if found is None or found.definition is None:
+            raise LookupError(f"{current.name} has no module instance {step!r}", [])
+        current = found.definition
+    return current
+
+
+def pick_module(model: SourceModel, requested: str | None) -> Definition:
     """The module a request is about.
 
-    ``requested`` (a short name or a symbol) wins. Otherwise the file's top: the
-    module no other module in the file instantiates, a System first, then the
-    one named like the file, then the first. A :class:`LookupError` carries
-    the candidates.
+    ``requested`` wins. Otherwise the file's top: the module no other module
+    in the file instantiates, a System first, then the one named like the
+    file, then the first. A :class:`LookupError` carries the candidates.
     """
-    names = [m["name"] for m in modules]
+    modules = list(model.definitions.values())
+    names = [m.name for m in modules]
     if requested:
-        for module in modules:
-            if requested in (module["name"], module["symbol"]):
-                return module
-        raise LookupError(f"no module {requested!r} in {file.name}", names)
+        if requested in model.definitions:
+            return model.definitions[requested]
+        raise LookupError(f"no module {requested!r} in {model.path.name}", names)
     if not modules:
-        raise LookupError(f"{file.name} defines no module", names)
-    used = {i["callee"] for m in modules for i in m["instances"]}
-    tops = [m for m in modules if m["symbol"] not in used] or modules
-    systems = [m for m in tops if m["root_kind"] == "system"]
+        raise LookupError(f"{model.path.name} defines no module", names)
+    used = {i.callee for m in modules for i in m.instances}
+    tops = [m for m in modules if m.name not in used] or modules
+    systems = [m for m in tops if m.kind == "system"]
     if len(systems) == 1:
         return systems[0]
-    stem = file.stem.replace("_", "").lower()
+    stem = model.path.stem.replace("_", "").lower()
     for module in tops:
-        if module["name"].lower() == stem:
+        if module.name.lower() == stem:
             return module
     return tops[0]
 
 
-__all__ = ["Design", "GraphBuilder", "failure_document", "pick_module"]
+def failure_document(
+    name: str, file: Path, errors: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """An empty partial document for a file that cannot be drawn."""
+    return {
+        "version": DOC_VERSION,
+        "partial": True,
+        "errors": errors,
+        "graph": {
+            "id": f"wf:{name}",
+            "nodes": [],
+            "edges": [],
+            "subgraphs": [_root_scope([], [])],
+            "meta": {"file": str(file)},
+        },
+    }
+
+
+def syntax_errors(model: SourceModel) -> list[dict[str, Any]]:
+    error = model.error
+    if error is None:
+        return []
+    return [
+        {
+            "message": f"invalid syntax: {error.message}",
+            "severity": "error",
+            "file": str(model.path),
+            "line": error.raw_line,
+            "column": error.raw_column + 1,
+        }
+    ]
+
+
+__all__ = [
+    "DEFAULT_HIERARCHY_BUDGET",
+    "document",
+    "failure_document",
+    "hierarchy",
+    "nested",
+    "pick_module",
+    "syntax_errors",
+]

@@ -1,0 +1,2 @@
+# REQUIRES: lsp-server
+# RUN: %python %S/Inputs/lsp_smoke.py %pycircuit_lsp_server %S/Inputs/structure.mlir

@@ -55,6 +55,7 @@ setup(
     },
     python_requires=">=3.10",
     install_requires=[],
+    extras_require={"ide": ["libcst>=1.1.0"]},
     packages=find_namespace_packages(
         include=[
             "pycircuit",
@@ -72,6 +73,9 @@ setup(
     entry_points={
         "console_scripts": [
             "pycircuit=pycircuit.cli:main",
+            "pycircuit-ide=pycircuit._ide.plan:main",
+            "pycircuit-sidecar=pycircuit._ide.sidecar:main",
+            "pycircuit-lsp-server=pycircuit._ide.lsp:main",
         ]
     },
     cmdclass={"bdist_wheel": PlatformBinaryWheel},

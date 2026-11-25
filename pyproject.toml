@@ -47,6 +47,10 @@ dev = [
     "ruff>=0.1.0",
     "mypy>=1.0.0",
     "pre-commit>=3.7.0",
+    "libcst>=1.1.0",
+]
+ide = [
+    "libcst>=1.1.0",
 ]
 docs = [
     "mkdocs>=1.5.0",
@@ -56,6 +60,9 @@ docs = [
 
 [project.scripts]
 pycircuit = "pycircuit.cli:main"
+pycircuit-ide = "pycircuit._ide.plan:main"
+pycircuit-sidecar = "pycircuit._ide.sidecar:main"
+pycircuit-lsp-server = "pycircuit._ide.lsp:main"
 
 [tool.setuptools.packages.find]
 where = ["python"]

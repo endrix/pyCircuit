@@ -50,7 +50,6 @@ add_acir_library(ACIRCodegen SOURCES
   HardwareEmitCppDefinition.cpp
   HardwareEmitVerilogFaults.cpp
   HardwareEmitVerilogDefinition.cpp
-  SourceStructure.cpp
   LINK_LIBRARIES ACIRDialect ACIRAnalysis HWIRValidation MLIRParser
 )
 target_include_directories(ACIRCodegen PUBLIC
