@@ -64,6 +64,11 @@ def test_rules_queues_and_state_accesses(tmp_path: Path) -> None:
         "get": "method",
         "snapshot": "method",
     }
+    # A state is a node of its own kind: Dialogram keeps `state` for an
+    # automaton's states, which it draws as names without ports.
+    (state,) = [node for node in graph["nodes"] if node["label"] == "transferred"]
+    assert state["kind"] == "variable"
+    assert [port["name"] for port in state["ports"]] == [""]
     # Each access is drawn the way its data moves.
     assert {
         ("ingress.pop", "transfer.ingress.pop"),
@@ -255,6 +260,59 @@ def test_edits_rename_create_and_delete(tmp_path: Path) -> None:
     # A Method's name is its callers' too: the diagram leaves it to the source.
     refused = _edit(source, "renameNode", **module, old="put", new="push")
     assert refused["status"] == "error"
+
+
+def test_tuple_outputs_are_named_by_what_is_returned(tmp_path: Path) -> None:
+    source = tmp_path / "pairs.py"
+    source.write_text(
+        "import pycircuit as ac\n\n\n"
+        "@ac.struct\nclass PairWord:\n    a: ac.u8\n    b: ac.u8\n\n\n"
+        "@ac.module\n"
+        "def Split(x: ac.u8, y: ac.u8) -> tuple[ac.u8, PairWord, ac.u8, ac.u8, ac.u8]:\n"
+        "    total = x + y\n"
+        "    pair = PairWord(a=x, b=y)\n"
+        "    return total, PairWord(a=y, b=x), x, x & y, pair.a\n\n\n"
+        "@ac.module\n"
+        "def Top(x: ac.u8) -> tuple[ac.u8, ac.u8]:\n"
+        "    total, swapped, same, both, first = Split(x, x)\n"
+        "    return total, total\n",
+        encoding="utf-8",
+    )
+
+    def outputs(graph: dict) -> list[str]:
+        return [n["label"] for n in graph["nodes"] if n["kind"] == "wf-output"]
+
+    # A name, the Struct a call builds, the field a read names. A parameter's
+    # name (an instance's input would share it) and an expression keep their
+    # place.
+    split = _plan(tmp_path, source, "--workflow", "Split")["graph"]
+    assert outputs(split) == ["total", "pair_word", "result_2", "result_3", "a"]
+
+    # A caller's instance has the same outputs. A name returned twice names
+    # neither output.
+    top = _plan(tmp_path, source, "--workflow", "Top")["graph"]
+    (instance,) = [n for n in top["nodes"] if n["kind"] == "instance"]
+    assert {
+        port.get("group") or port["name"]
+        for port in instance["ports"]
+        if port["direction"] == "out"
+    } == {"total", "pair_word", "result_2", "result_3", "a"}
+    assert outputs(top) == ["result_0", "result_1"]
+    assert {
+        ("Split.total", "result_0.result_0"),
+        ("Split.total", "result_1.result_1"),
+    } <= _links(top, "data")
+
+    # An edit finds a named output by its place in the return.
+    answer = _edit(
+        source,
+        "connect",
+        workflow="Split",
+        from_port={"type": "workflow", "name": "y"},
+        to_port={"type": "workflow", "name": "total"},
+    )
+    assert answer["status"] == "ok"
+    assert "return y, PairWord(a=y, b=x), x, x & y, pair.a" in source.read_text()
 
 
 def test_connections_are_call_arguments(tmp_path: Path) -> None:

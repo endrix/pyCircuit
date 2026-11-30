@@ -12,7 +12,9 @@ One module definition is one graph, drawn from what its source declares
 * a child instance is a node: an ordinary module is an ``instance`` the
   diagram drills into, a ``queue``, ``memory`` or ``register`` a standard leaf;
 * its state, Rules, Methods and module reference parameters are nodes of
-  their own families, and a module-scope computation is a ``logic`` node;
+  their own families (a state of kind ``variable``, since Dialogram keeps
+  ``state`` for an automaton's states), and a module-scope computation is a
+  ``logic`` node;
 * values are ``data`` edges; one that reads a field of its source says
   which where it ends (``meta.toSlice``);
 * each use of a state is one ``state`` edge from it: a Rule or Method that
@@ -202,9 +204,11 @@ class _ModuleGraph:
         for instance in d.instances:
             self._instance_node(instance)
         for name, value_type, where in d.states:
+            # Of kind `variable`: Dialogram keeps `state` for an automaton's
+            # states, which it draws as names without ports.
             ident = graph.node(
                 node_id(name),
-                "state",
+                "variable",
                 name,
                 type=value_type,
                 meta=_meta("state", where),

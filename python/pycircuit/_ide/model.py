@@ -15,6 +15,8 @@ denotes its results.
 
 from __future__ import annotations
 
+import keyword
+import re
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
@@ -329,6 +331,26 @@ def _tuple(node: cst.CSTNode | None) -> list[cst.BaseExpression] | None:
     return None
 
 
+def _returned_name(value: cst.BaseExpression) -> str | None:
+    """The name a returned value is known by: a name, the field a read
+    names, or the Struct or function a call builds, in snake_case."""
+    if isinstance(value, cst.Name):
+        name = value.value
+    elif isinstance(value, cst.Attribute):
+        name = value.attr.value
+    elif isinstance(value, cst.Call) and dotted(value.func):
+        name = _snake(dotted(value.func).rpartition(".")[2])
+    else:
+        return None
+    return name if name.isidentifier() and not keyword.iskeyword(name) else None
+
+
+def _snake(name: str) -> str:
+    """``PcpiRequest`` -> ``pcpi_request``, ``IRQState`` -> ``irq_state``."""
+    name = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()
+
+
 class SourceReader:
     """Reads one source: its imports, then every definition's signature, then
     every definition's body."""
@@ -520,6 +542,36 @@ class ModuleReader:
             else:
                 d.inputs.append(self.reader.port(name, annotation))
         d.outputs = self.reader.results(self.function.returns)
+        self._name_outputs()
+
+    def _name_outputs(self) -> None:
+        """The outputs of a tuple take the names the module returns them by:
+        a returned name, the field a returned read names, or the Struct or
+        function a returned call builds, in snake_case. Named here, before
+        any body is read, because a caller binds an instance's outputs by
+        these names. An output its returns name otherwise, differently, twice
+        or by a parameter's name (an instance's input and output share one
+        namespace) keeps ``result_<i>``."""
+        d = self.definition
+        if len(d.outputs) < 2:
+            return
+        returns = [
+            values
+            for statement in flatten(self.function.body.body)
+            if isinstance(statement, cst.Return)
+            for values in [_tuple(statement.value)]
+            if values is not None and len(values) == len(d.outputs)
+        ]
+        if not returns:
+            return
+        names: list[str | None] = []
+        for index in range(len(d.outputs)):
+            found = {_returned_name(values[index]) for values in returns}
+            names.append(found.pop() if len(found) == 1 else None)
+        taken = set(d.parameters) | {port.name for port in d.outputs}
+        for port, name in zip(d.outputs, names, strict=True):
+            if name is not None and name not in taken and names.count(name) == 1:
+                port.name = name
 
     def body(self) -> None:
         d = self.definition
