@@ -331,18 +331,26 @@ def _tuple(node: cst.CSTNode | None) -> list[cst.BaseExpression] | None:
     return None
 
 
-def _returned_name(value: cst.BaseExpression) -> str | None:
-    """The name a returned value is known by: a name, the field a read
-    names, or the Struct or function a call builds, in snake_case."""
+def _returned_name(value: cst.BaseExpression) -> tuple[str, bool] | None:
+    """The name a returned value is known by, and whether it is the value's
+    own (a name returned as it is): a name, the field a read names, or the
+    Struct or function a call builds, in snake_case. A call of a value's
+    method (``word.trunc(8)``) names nothing."""
+    own = isinstance(value, cst.Name)
     if isinstance(value, cst.Name):
         name = value.value
     elif isinstance(value, cst.Attribute):
         name = value.attr.value
     elif isinstance(value, cst.Call) and dotted(value.func):
-        name = _snake(dotted(value.func).rpartition(".")[2])
+        base, _, last = dotted(value.func).rpartition(".")
+        if base and not last[:1].isupper():
+            return None
+        name = _snake(last)
     else:
         return None
-    return name if name.isidentifier() and not keyword.iskeyword(name) else None
+    if not name.isidentifier() or keyword.iskeyword(name):
+        return None
+    return name, own
 
 
 def _snake(name: str) -> str:
@@ -549,9 +557,15 @@ class ModuleReader:
         a returned name, the field a returned read names, or the Struct or
         function a returned call builds, in snake_case. Named here, before
         any body is read, because a caller binds an instance's outputs by
-        these names. An output its returns name otherwise, differently, twice
-        or by a parameter's name (an instance's input and output share one
-        namespace) keeps ``result_<i>``."""
+        these names.
+
+        An output keeps ``result_<i>`` when no name is found for it, when its
+        returns name it differently, or when another output would have the
+        same name. It also keeps it rather than take a name that is already a
+        port of the module's instances (a parameter's, a Method's, ``self``)
+        or another node's label (a state's, a table's, a Rule's, an
+        instance's) unless it returns that very node: an edit asked of one
+        would otherwise land on the other."""
         d = self.definition
         if len(d.outputs) < 2:
             return
@@ -564,14 +578,46 @@ class ModuleReader:
         ]
         if not returns:
             return
+        ports = set(d.parameters) | {port.name for port in d.outputs} | {"self"}
+        labels = self._labels(ports)
         names: list[str | None] = []
         for index in range(len(d.outputs)):
             found = {_returned_name(values[index]) for values in returns}
-            names.append(found.pop() if len(found) == 1 else None)
-        taken = set(d.parameters) | {port.name for port in d.outputs}
+            only = found.pop() if len(found) == 1 else None
+            if only is None or only[0] in ports or (only[0] in labels and not only[1]):
+                names.append(None)
+            else:
+                names.append(only[0])
         for port, name in zip(d.outputs, names, strict=True):
-            if name is not None and name not in taken and names.count(name) == 1:
+            if name is not None and names.count(name) == 1:
                 port.name = name
+
+    def _labels(self, ports: set[str]) -> set[str]:
+        """The labels of the module's other nodes: its states and tables, its
+        Rules and its instances. Its Methods' names join ``ports``: an
+        instance of the module has a port for each."""
+        labels: set[str] = set()
+        for statement in flatten(self.function.body.body):
+            if isinstance(statement, cst.FunctionDef):
+                kind = self.reader.decorated(statement, ACTOR_DECORATORS)
+                if kind == "method":
+                    ports.add(statement.name.value)
+                elif kind:
+                    labels.add(statement.name.value)
+            elif isinstance(statement, cst.AnnAssign):
+                if isinstance(statement.target, cst.Name):
+                    labels.add(statement.target.value)
+            elif isinstance(statement, cst.Assign | cst.Expr):
+                made = self._construct(statement.value)
+                targets = getattr(statement, "targets", [])
+                target = targets[0].target if len(targets) == 1 else None
+                if isinstance(target, cst.Name) and (
+                    made or self._table(statement.value)
+                ):
+                    labels.add(target.value)
+                elif made:
+                    labels.add(made[1])
+        return labels
 
     def body(self) -> None:
         d = self.definition

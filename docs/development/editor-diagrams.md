@@ -44,10 +44,15 @@ Each graph shows one module definition, read as the language binds its names:
   `result`. The outputs of a tuple are called by what the module returns in
   their place: a name, the field a read names, or the Struct or function a
   call builds, in snake_case (`return request, irqs.eoi, PcpiRequest(...)`
-  gives `request`, `eoi` and `pcpi_request`). An output returned otherwise,
-  under different names, under a name another output has, or under a
-  parameter's name (an instance's inputs and outputs share their names) is
-  `result_<i>`. An instance's outputs are its module's.
+  gives `request`, `eoi` and `pcpi_request`). An instance's outputs are its
+  module's. An output is `result_<i>` when it is returned as an expression or
+  a value's method call (`word.trunc(8)`), under different names by different
+  returns, or under a name another output has. It is also `result_<i>` rather
+  than take a name its instances already have a port of (a parameter's, a
+  Method's, `self`), or another node's label (a state's, a table's, a Rule's,
+  an instance's) unless it returns that node by its name: an edit asked of
+  one would otherwise reach the other. An output is called by what it
+  returns, so an edit that returns something else in its place renames it.
 - Each call of a module is an `instance` node that the diagram opens. An
   instance bound to a name is called by that name. An anonymous one is called
   by its module, numbered when the module is called more than once. A
