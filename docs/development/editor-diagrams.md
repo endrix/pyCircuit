@@ -40,7 +40,19 @@ resolves to `../functional_float/word_arithmetic.py`.
 Each graph shows one module definition, read as the language binds its names:
 
 - Data inputs and outputs are boundary nodes. A parameter whose annotation is a
-  module is a `reference` node: an existing instance passed in.
+  module is a `reference` node: an existing instance passed in. One output is
+  `result`. The outputs of a tuple are called by what the module returns in
+  their place: a name, the field a read names, or the Struct or function a
+  call builds, in snake_case (`return request, irqs.eoi, PcpiRequest(...)`
+  gives `request`, `eoi` and `pcpi_request`). An instance's outputs are its
+  module's. An output is `result_<i>` when it is returned as an expression or
+  a value's method call (`word.trunc(8)`), under different names by different
+  returns, or under a name another output has. It is also `result_<i>` rather
+  than take a name its instances already have a port of (a parameter's, a
+  Method's, `self`), or another node's label (a state's, a table's, a Rule's,
+  an instance's) unless it returns that node by its name: an edit asked of
+  one would otherwise reach the other. An output is called by what it
+  returns, so an edit that returns something else in its place renames it.
 - Each call of a module is an `instance` node that the diagram opens. An
   instance bound to a name is called by that name. An anonymous one is called
   by its module, numbered when the module is called more than once. A
@@ -81,12 +93,13 @@ Each graph shows one module definition, read as the language binds its names:
   inputs, outputs and state, stay one port.
 - `access` edges connect a Rule or Method to each Method it calls, a queue's
   or memory's included. Each edge points the way the data moves.
-- A state is one node with one unnamed port, and each use of it one `state`
-  edge from that port, with `meta.access` `read`, `write` or `read-write`. A
-  Rule or Method that writes the state has an undirected edge (no
-  arrowhead), whether or not it also reads it: every read observes the
-  committed value, so a read and a write make no loop. A Rule, Method,
-  computation or input that only reads it has an arrow towards itself.
+- A state is one node, of kind `variable` and family `state`, with one
+  unnamed port, and each use of it one `state` edge from that port, with
+  `meta.access` `read`, `write` or `read-write`. A Rule or Method that writes
+  the state has an undirected edge (no arrowhead), whether or not it also
+  reads it: every read observes the committed value, so a read and a write
+  make no loop. A Rule, Method, computation or input that only reads it has an
+  arrow towards itself.
 - `reference` edges run from an existing instance to every module that it is
   passed to.
 
